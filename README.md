@@ -2,17 +2,18 @@
 
 > **Verified document Q&A with LangGraph orchestration, hybrid retrieval, and dual safety guards against hallucination and out-of-scope answers.**
 
-[![CI](https://github.com/ehabelshridy/docchat-agentic/actions/workflows/ci.yml/badge.svg)](https://github.com/ehabelshridy/docchat-agentic/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11+-blue)
 ![LangGraph](https://img.shields.io/badge/LangGraph-0.2+-green)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.110+-teal)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
+![DocChat demo](DocChat.gif)
+
 ---
 
 ## Overview
 
-DocChat is a production-style **Corrective Agentic RAG** system built on [LangGraph](https://github.com/langchain-ai/langgraph). It answers clinical questions exclusively from indexed FDA drug-label documents — refusing to hallucinate or answer outside its knowledge base — and shows users a live verification trail (relevance status, groundedness status, retry count, source citations) for every response.
+DocChat is a production-style **Corrective Agentic RAG** system built on [LangGraph](https://github.com/langchain-ai/langgraph). It answers clinical questions exclusively from indexed FDA drug-label documents — with safeguards that fall back to an honest "I don't know" when it cannot find or verify an answer. Every response shows a verification trail: relevance status, groundedness status, retry count and source citations.
 
 The project was built as a portfolio piece demonstrating:
 - **Agentic pipeline design** with conditional edges and self-correcting loops
@@ -24,44 +25,50 @@ The project was built as a portfolio piece demonstrating:
 
 ## Architecture
 
-```
-User question
-      │
-      ▼
-┌─────────────┐
-│   retrieve  │  Hybrid retrieval: BM25 + ChromaDB dense search,
-│    node     │  results fused with Reciprocal Rank Fusion (RRF)
-└──────┬──────┘
-       │
-       ▼
-┌─────────────────┐     irrelevant chunk      ┌───────────────┐
-│ grade_relevance │ ─────────────────────────►│ rewrite_query │
-│     node        │  (per-chunk, temp=0)       │     node      │
-│                 │◄──────────────────────────│  (retry loop) │
-└──────┬──────────┘     rewritten query       └───────────────┘
-       │ all chunks irrelevant
-       │ after MAX_RETRIES
-       │                        ┌──────────────────┐
-       │ at least 1 relevant    │                  │
-       ▼                        │   fallback node  │
-┌─────────────────┐             │ "out of scope"   │
-│ generate_answer │             │                  │
-│     node        │             └──────────────────┘
-└──────┬──────────┘                     ▲
-       │                                │
-       ▼                                │
-┌──────────────────┐   not grounded     │
-│ check_groundedness├───────────────────┘ (after MAX_RETRIES
-│     node         │   (temp=0)            → "unverified")
-└──────┬───────────┘
-       │ grounded
-       ▼
-  Final response
-  + source citations
-  + verification status strip (shown in UI)
+### Agent graph (`backend/graph.py`)
+
+```mermaid
+flowchart TD
+    START([User question]) --> retrieve["retrieve<br/>BM25 + ChromaDB, RRF, top 5"]
+    retrieve --> grade["grade_relevance<br/>judges each chunk, temp=0"]
+
+    grade -->|"at least 1 relevant"| generate["generate_answer<br/>relevant chunks only"]
+    grade -->|"none, fewer than 2 rewrites"| rewrite["rewrite_query"]
+    grade -->|"none after 2 rewrites"| fallback["fallback"]
+    rewrite --> retrieve
+
+    generate --> check["check_groundedness<br/>judge, temp=0"]
+    check -->|"grounded"| DONE([Answer + sources])
+    check -->|"1st failure"| generate
+    check -->|"2nd failure"| fallback
+    fallback --> FB([Out-of-scope or unverified message])
 ```
 
-**Two independent retry budgets** (`MAX_RELEVANCE_RETRIES = 2`, `MAX_GENERATION_RETRIES = 2`) guarantee both loops always terminate — either with a verified answer or a transparent fallback message, never an infinite loop or a hallucinated guess.
+Both loops are bounded: up to **2 query rewrites** and **1 answer regeneration**. After that the user gets a clear fallback message with no sources.
+
+### System overview
+
+```mermaid
+flowchart LR
+    subgraph Ingestion["Ingestion (offline)"]
+        FDA[openFDA API] --> fetch[fetch_fda_labels.py]
+        fetch --> raw[(data/raw_labels)]
+        raw --> docling["Docling + HybridChunker<br/>max 512 tokens"]
+        docling --> embed[text-embedding-3-small]
+    end
+
+    embed --> chroma[(ChromaDB)]
+    docling --> bm25[(BM25 index)]
+
+    subgraph Serving["Serving (online)"]
+        UI[Vanilla JS UI] -->|"POST /chat"| API[FastAPI]
+        API --> agent[LangGraph agent]
+        agent --> llm[gpt-4o-mini]
+    end
+
+    agent -->|"dense search"| chroma
+    agent -->|"keyword search"| bm25
+```
 
 ---
 
@@ -86,13 +93,13 @@ User question
 ## Project Structure
 
 ```
-docchat-agentic/
+DocChat-agentic/
 │
 ├── backend/                   # FastAPI app + LangGraph pipeline
 │   ├── main.py                # FastAPI entry point; serves frontend at /
 │   ├── graph.py               # LangGraph StateGraph (all nodes + edges)
 │   ├── retrieval.py           # HybridRetriever: BM25 + ChromaDB + RRF
-│   └── llm.py                 # HF Inference API calls (embeddings + chat)
+│   └── llm.py                 # OpenAI API calls (embeddings + chat)
 │
 ├── frontend/                  # Single-page chat UI (no build step needed)
 │   ├── index.html
@@ -107,8 +114,10 @@ docchat-agentic/
 │       ├── diagnose_relevance_judge.py
 │       └── diagnose_groundedness.py
 │
-├── .env.example               # Required environment variables template
-├── .gitignore
+├── tests/                     # Unit, pipeline (mocked) and end-to-end tests
+├── Dockerfile                 # Multi-stage build, non-root user
+├── docker-compose.yml         # `app` and one-shot `ingest` services
+├── env.example                # Environment variables template
 ├── requirements.txt
 └── README.md
 ```
@@ -120,8 +129,8 @@ docchat-agentic/
 ### 1. Clone & install
 
 ```bash
-git clone https://github.com/ehabelshridy/docchat-agentic.git
-cd docchat-agentic
+git clone https://github.com/ehabelshridy/DocChat-agentic.git
+cd DocChat-agentic
 
 python -m venv venv
 # Windows:  venv\Scripts\activate
@@ -133,7 +142,7 @@ pip install -r requirements.txt
 ### 2. Configure environment
 
 ```bash
-cp .env.example .env
+cp env.example .env
 # Open .env and set OPENAI_API_KEY=sk-xxxxxxxxxxxxxxxxxx
 ```
 
@@ -233,52 +242,17 @@ The test suite has three layers — run whichever fits your context.
 | `tests/test_pipeline.py` | Graph routing (LLM mocked) | No | No | < 5s |
 | `tests/test_e2e.py` | Full pipeline on real data | Yes | Yes | ~30s |
 
-### Install pytest
-
-```bash
-pip install pytest
-```
-
-### Run unit tests only (fast, free, no setup needed)
-
-```bash
-pytest tests/test_unit.py -v
-```
-
-### Run unit + integration tests (no API or index required)
+### Run the offline tests (no API key or index required)
 
 ```bash
 pytest tests/test_unit.py tests/test_pipeline.py -v
 ```
 
-### Run all tests (requires OPENAI_API_KEY in `.env` and indexed `chroma_db/`)
+### Run all tests (requires `OPENAI_API_KEY` in `.env` and an indexed `chroma_db/`)
 
 ```bash
 pytest tests/ -v
 ```
-
-### Run without E2E tests (recommended for CI to avoid API costs)
-
-```bash
-pytest tests/ -v --ignore=tests/test_e2e.py
-```
-
-### Expected output (unit + integration)
-
-```
-tests/test_unit.py::TestTokenizer::test_removes_stopwords        PASSED
-tests/test_unit.py::TestTokenizer::test_keeps_drug_name          PASSED
-tests/test_unit.py::TestTokenizer::test_keeps_use_and_uses       PASSED
-...
-tests/test_pipeline.py::TestHappyPath::test_relevant_and_grounded_on_first_try  PASSED
-tests/test_pipeline.py::TestRelevanceRetryLoop::test_one_relevance_retry_then_success  PASSED
-tests/test_pipeline.py::TestRelevanceRetryLoop::test_max_relevance_retries_triggers_fallback  PASSED
-tests/test_pipeline.py::TestRelevanceRetryLoop::test_mixed_batch_one_relevant_chunk_passes  PASSED
-...
-26 passed in 3.2s
-```
-
-> The E2E tests skip automatically if `OPENAI_API_KEY` or `chroma_db/` are missing — no manual flags needed.
 
 ---
 
@@ -290,7 +264,7 @@ The naive approach (grade all retrieved chunks together as one blob) fails when 
 
 ### Why temperature=0 on the judge nodes?
 
-`grade_relevance_node` and `check_groundedness_node` make binary `true`/`false` decisions. Any temperature above 0 lets a small model (7B) flip its verdict on *identical input* across different calls — observed in practice. Setting `temperature=0.0` makes these classification decisions as deterministic as the underlying model allows. `generate_answer_node` and `rewrite_query_node` use `temperature=0.2`/`0.3` since those are genuinely creative text-generation tasks.
+`grade_relevance_node` and `check_groundedness_node` make binary `true`/`false` decisions. A temperature above 0 lets a judge model flip its verdict on *identical input* across calls. Setting `temperature=0.0` makes these classification decisions as deterministic as the underlying model allows. `generate_answer_node` and `rewrite_query_node` use `temperature=0.2`/`0.3` since those are genuinely creative text-generation tasks.
 
 ### Why hybrid retrieval (BM25 + dense)?
 
@@ -323,13 +297,17 @@ python scripts/diagnostics/diagnose_groundedness.py "what is the use of betadine
 
 ### `POST /chat`
 
-```json
-// Request
-{ "question": "What is the maximum dose of Metformin for renal impairment?" }
+Request:
 
-// Response
+```json
+{ "question": "What is the maximum dose of Metformin for renal impairment?" }
+```
+
+Response (illustrative values):
+
+```json
 {
-  "answer": "The maximum recommended dose is 1000 mg per day for patients with eGFR 30-45 mL/min/1.73m².",
+  "answer": "...",
   "sources": [
     { "source_file": "Metformin_a1b2c3d4.txt", "section": "Dosage and Administration" }
   ],
@@ -337,6 +315,8 @@ python scripts/diagnostics/diagnose_groundedness.py "what is the use of betadine
   "generation_retries": 0
 }
 ```
+
+`sources` is empty when the answer is a fallback message.
 
 ### `GET /health`
 
@@ -346,9 +326,22 @@ python scripts/diagnostics/diagnose_groundedness.py "what is the use of betadine
 
 ---
 
+## Known Issues
+
+- The query tokenizer in `retrieval.py` drops `use`/`uses`, while the index keeps them. `test_keeps_use_and_uses` fails until this is fixed.
+- In `docker-compose.yml`, line breaks split the `ingest_pipeline.py` command. Indexing runs with default paths, then the service exits with an error.
+
+---
+
+## Disclaimer
+
+A portfolio project, not a medical device. Do not use it for clinical decisions.
+
+---
+
 ## License
 
-MIT — see [LICENSE](LICENSE) for details.
+MIT
 
 ---
 
@@ -356,4 +349,4 @@ MIT — see [LICENSE](LICENSE) for details.
 
 **Ehab El-Shridy** — AI Developer specializing in Agentic AI and RAG systems.
 
-[![GitHub](https://img.shields.io/badge/GitHub-ehabelshridy-black?logo=github)](https://github.com/ehabelshridy/agentic-rag)
+[![GitHub](https://img.shields.io/badge/GitHub-ehabelshridy-black?logo=github)](https://github.com/ehabelshridy)
